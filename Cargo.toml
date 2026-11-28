@@ -3,6 +3,7 @@ members = [
     "core",
     "games",
     "bridge",
+    "supervisor",
 ]
 resolver = "2"
 
