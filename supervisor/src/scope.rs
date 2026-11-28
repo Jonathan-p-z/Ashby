@@ -3,6 +3,45 @@
 //! Default policy is deny. Callers resolve DNS themselves and pass the
 //! addresses in, so every decision here is a pure function of its inputs.
 //!
+//! # Two phases, and DNS ordering
+//!
+//! Judging a target takes two steps, and the caller must never resolve a name
+//! before the first one has succeeded.
+//!
+//! 1. [`Scope::authorize_url_name`] or [`Scope::authorize_host_name`] check
+//!    everything that does not depend on addresses: URL prefilter, scheme,
+//!    userinfo, port, host syntax, `localhost`, name rules and exclusions. They
+//!    take no addresses, so a name outside the scope is refused before any DNS
+//!    query for it exists. An IP literal needs no DNS, so it gets its complete
+//!    decision here.
+//! 2. Only after phase 1 returned `Ok(pending)` may the caller resolve
+//!    `pending.host()`. [`PendingTarget::approve`] (or [`PendingHost::approve`])
+//!    then judges the resolved addresses: forbidden ranges, CIDR exclusions,
+//!    and an empty list is refused.
+//!
+//! Resolving first and checking afterwards leaks the name to the resolver
+//! (and to whoever watches it) even for targets that end up refused, which is a
+//! data channel the agent controls.
+//!
+//! ```
+//! use std::net::IpAddr;
+//! use supervisor::scope::Scope;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let scope = Scope::new(&["vf.com"])?;
+//! let pending = scope.authorize_url_name("https://vf.com/")?;
+//! // Only now is it acceptable to resolve pending.host().
+//! let ips: Vec<IpAddr> = vec!["93.184.216.34".parse()?];
+//! let approved = pending.approve(&scope, &ips)?;
+//! assert_eq!((approved.host.as_str(), approved.port), ("vf.com", 443));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Scope::authorize_url`], [`Scope::check_url`] and [`Scope::check_host`]
+//! remain as one-shot wrappers over the two phases. Use them only when the
+//! addresses are already known, for example in tests.
+//!
 //! # Rules
 //!
 //! * `vf.com`: exact domain, matches only itself.
@@ -66,8 +105,8 @@
 //!
 //! # URLs
 //!
-//! [`Scope::authorize_url`] (and [`Scope::check_url`] on top of it) accepts
-//! only `http` and `https`, no userinfo, and a port in the configured list
+//! [`Scope::authorize_url_name`] (and [`Scope::authorize_url`] on top of it)
+//! accepts only `http` and `https`, no userinfo, and a port in the configured list
 //! (default 80 and 443; a missing port means the scheme default).
 //!
 //! Before parsing, the whole input is rejected if it contains whitespace,
@@ -79,13 +118,15 @@
 //!
 //! # Connecting without TOCTOU
 //!
-//! [`Approved`] is the only thing the caller should connect with: dial exactly
+//! [`Approved`] (or [`ApprovedHost`]) is the only thing the caller should
+//! connect with: dial exactly
 //! `ips` on `port`, and use `host` for the `Host` header and TLS server name.
 //! Resolving the name again, or re-parsing the URL string, reopens the gap
 //! between the check and the connection.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ipnet::IpNet;
 use url::{Host, Url};
@@ -138,12 +179,17 @@ enum Rule {
 
 #[derive(Debug, Clone)]
 pub struct Scope {
+    id: u64,
     allow: RuleSet,
     exclude: RuleSet,
     ports: Vec<u16>,
 }
 
-type Authorized = (String, Vec<IpAddr>);
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_scope_id() -> u64 {
+    NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 fn normalize_domain(host: &str) -> Result<String, &'static str> {
     if host.is_empty() {
@@ -315,6 +361,129 @@ fn forbidden_by_default(ip: IpAddr) -> bool {
     }
 }
 
+/// Outcome of the name checks, shared by both pending types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NameCheck {
+    scope_id: u64,
+    host: String,
+    literal: Option<IpAddr>,
+}
+
+impl NameCheck {
+    fn approve(&self, scope: &Scope, resolved_ips: &[IpAddr]) -> Result<Vec<IpAddr>, String> {
+        if scope.id != self.scope_id {
+            return Err("pending target was issued by a different scope".to_string());
+        }
+        if let Some(ip) = self.literal {
+            return Ok(vec![ip]);
+        }
+        let name = &self.host;
+        if resolved_ips.is_empty() {
+            return Err(format!("host {name} has no resolved addresses"));
+        }
+        for &ip in resolved_ips {
+            if scope.excludes_ip(ip) {
+                return Err(format!("host {name} resolves to {ip}, an excluded range"));
+            }
+            if !scope.explicitly_allows(ip) && forbidden_by_default(ip) {
+                return Err(format!(
+                    "host {name} resolves to {ip}, a forbidden range not explicitly allowed"
+                ));
+            }
+        }
+        Ok(resolved_ips.to_vec())
+    }
+}
+
+/// A URL whose name passed phase 1. It can only be created by
+/// [`Scope::authorize_url_name`] and only turned into an [`Approved`] by
+/// [`PendingTarget::approve`].
+///
+/// ```
+/// use supervisor::scope::Scope;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let scope = Scope::new(&["vf.com"])?;
+/// let pending = scope.authorize_url_name("http://VF.com./")?;
+/// assert_eq!((pending.host(), pending.port()), ("vf.com", 80));
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The fields are private, so it cannot be built outside this module:
+///
+/// ```compile_fail
+/// use supervisor::scope::PendingTarget;
+///
+/// let _forged = PendingTarget { port: 443 };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTarget {
+    check: NameCheck,
+    port: u16,
+}
+
+impl PendingTarget {
+    /// Normalized host. Resolve this, and only this, when it is a name.
+    pub fn host(&self) -> &str {
+        &self.check.host
+    }
+
+    /// Effective port (the scheme default when the URL has none).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Phase 2: judges the resolved addresses. For an IP literal the addresses
+    /// are ignored and the literal itself is returned.
+    ///
+    /// `scope` must be the scope that issued this target.
+    pub fn approve(self, scope: &Scope, resolved_ips: &[IpAddr]) -> Result<Approved, String> {
+        let ips = self.check.approve(scope, resolved_ips)?;
+        Ok(Approved {
+            host: self.check.host,
+            port: self.port,
+            ips,
+        })
+    }
+}
+
+/// Host-only counterpart of [`Approved`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedHost {
+    pub host: String,
+    pub ips: Vec<IpAddr>,
+}
+
+/// A host whose name passed phase 1, created only by
+/// [`Scope::authorize_host_name`].
+///
+/// ```compile_fail
+/// use supervisor::scope::PendingHost;
+///
+/// let _forged = PendingHost {};
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHost {
+    check: NameCheck,
+}
+
+impl PendingHost {
+    /// Normalized host. Resolve this, and only this, when it is a name.
+    pub fn host(&self) -> &str {
+        &self.check.host
+    }
+
+    /// Phase 2, see [`PendingTarget::approve`].
+    pub fn approve(self, scope: &Scope, resolved_ips: &[IpAddr]) -> Result<ApprovedHost, String> {
+        let ips = self.check.approve(scope, resolved_ips)?;
+        Ok(ApprovedHost {
+            host: self.check.host,
+            ips,
+        })
+    }
+}
+
 fn url_authority(url: &str) -> &str {
     url.split_once(':')
         .map_or("", |(_, rest)| rest)
@@ -327,6 +496,7 @@ fn url_authority(url: &str) -> &str {
 impl Scope {
     pub fn new<S: AsRef<str>>(rules: &[S]) -> Result<Self, ScopeError> {
         let mut scope = Scope {
+            id: next_scope_id(),
             allow: RuleSet::default(),
             exclude: RuleSet::default(),
             ports: DEFAULT_PORTS.to_vec(),
@@ -337,8 +507,11 @@ impl Scope {
         Ok(scope)
     }
 
+    /// Replaces the allowed port list. The result is a new scope identity:
+    /// targets issued by the previous configuration cannot be approved by it.
     pub fn with_ports(mut self, ports: &[u16]) -> Self {
         self.ports = ports.to_vec();
+        self.id = next_scope_id();
         self
     }
 
@@ -381,11 +554,11 @@ impl Scope {
             .any(|net| net.contains(&ip) || embedded.is_some_and(|e| net.contains(&e)))
     }
 
-    fn authorize_ip_literal(&self, ip: IpAddr) -> Result<Authorized, String> {
+    fn judge_ip_literal(&self, ip: IpAddr) -> Result<(), String> {
         if self.excludes_ip(ip) {
             Err(format!("address {ip} is excluded"))
         } else if self.explicitly_allows(ip) {
-            Ok((ip.to_string(), vec![ip]))
+            Ok(())
         } else if forbidden_by_default(ip) {
             Err(format!(
                 "address {ip} is in a forbidden range and not explicitly allowed"
@@ -395,9 +568,18 @@ impl Scope {
         }
     }
 
-    fn authorize_host(&self, host: &str, resolved_ips: &[IpAddr]) -> Result<Authorized, String> {
+    fn check_literal(&self, ip: IpAddr) -> Result<NameCheck, String> {
+        self.judge_ip_literal(ip)?;
+        Ok(NameCheck {
+            scope_id: self.id,
+            host: ip.to_string(),
+            literal: Some(ip),
+        })
+    }
+
+    fn check_name(&self, host: &str) -> Result<NameCheck, String> {
         if let Some(ip) = parse_ip_literal(host) {
-            return self.authorize_ip_literal(ip);
+            return self.check_literal(ip);
         }
         let name = normalize_domain(host).map_err(|reason| format!("invalid host: {reason}"))?;
         if name == "localhost" || name.ends_with(".localhost") {
@@ -409,34 +591,40 @@ impl Scope {
         if !self.allow.matches_name(&name) {
             return Err(format!("host {name} is not in scope"));
         }
-        if resolved_ips.is_empty() {
-            return Err(format!("host {name} has no resolved addresses"));
-        }
-        for &ip in resolved_ips {
-            if self.excludes_ip(ip) {
-                return Err(format!("host {name} resolves to {ip}, an excluded range"));
-            }
-            if !self.explicitly_allows(ip) && forbidden_by_default(ip) {
-                return Err(format!(
-                    "host {name} resolves to {ip}, a forbidden range not explicitly allowed"
-                ));
-            }
-        }
-        Ok((name, resolved_ips.to_vec()))
+        Ok(NameCheck {
+            scope_id: self.id,
+            host: name,
+            literal: None,
+        })
+    }
+
+    /// Phase 1 for a bare hostname or IP literal. Takes no addresses, so the
+    /// name is judged before any DNS query for it exists.
+    pub fn authorize_host_name(&self, host: &str) -> Result<PendingHost, String> {
+        Ok(PendingHost {
+            check: self.check_name(host)?,
+        })
     }
 
     /// Checks a hostname (or IP literal) together with its resolved addresses.
+    ///
+    /// One-shot wrapper over the two phases, for callers that already hold the
+    /// addresses. Do not resolve a name just to call this.
     pub fn check_host(&self, host: &str, resolved_ips: &[IpAddr]) -> Decision {
-        match self.authorize_host(host, resolved_ips) {
+        match self
+            .authorize_host_name(host)
+            .and_then(|pending| pending.approve(self, resolved_ips))
+        {
             Ok(_) => Decision::Allow,
             Err(reason) => Decision::Deny(reason),
         }
     }
 
-    /// Validates a URL and returns the exact target to connect to.
+    /// Phase 1 for a URL. Takes no addresses, so the name is judged before any
+    /// DNS query for it exists.
     ///
     /// `Err` carries the reason for the refusal.
-    pub fn authorize_url(&self, url: &str, resolved_ips: &[IpAddr]) -> Result<Approved, String> {
+    pub fn authorize_url_name(&self, url: &str) -> Result<PendingTarget, String> {
         if url
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
@@ -462,13 +650,21 @@ impl Scope {
             Some(port) => return Err(format!("port {port} is not allowed")),
             None => return Err("url has no usable port".to_string()),
         };
-        let (host, ips) = match parsed.host() {
-            Some(Host::Domain(domain)) => self.authorize_host(domain, resolved_ips)?,
-            Some(Host::Ipv4(ip)) => self.authorize_ip_literal(IpAddr::V4(ip))?,
-            Some(Host::Ipv6(ip)) => self.authorize_ip_literal(IpAddr::V6(ip))?,
+        let check = match parsed.host() {
+            Some(Host::Domain(domain)) => self.check_name(domain)?,
+            Some(Host::Ipv4(ip)) => self.check_literal(IpAddr::V4(ip))?,
+            Some(Host::Ipv6(ip)) => self.check_literal(IpAddr::V6(ip))?,
             None => return Err("url has no host".to_string()),
         };
-        Ok(Approved { host, port, ips })
+        Ok(PendingTarget { check, port })
+    }
+
+    /// Validates a URL and returns the exact target to connect to.
+    ///
+    /// One-shot wrapper over the two phases, for callers that already hold the
+    /// addresses. Do not resolve a name just to call this.
+    pub fn authorize_url(&self, url: &str, resolved_ips: &[IpAddr]) -> Result<Approved, String> {
+        self.authorize_url_name(url)?.approve(self, resolved_ips)
     }
 
     pub fn check_url(&self, url: &str, resolved_ips: &[IpAddr]) -> Decision {
@@ -1137,7 +1333,10 @@ mod tests {
         }
         for host in ["vf.com", "bad.example.com", "10.1.2.3", "", "VF.COM."] {
             let ips = [ip(PUBLIC)];
-            match (s.authorize_host(host, &ips), s.check_host(host, &ips)) {
+            let two_phase = s
+                .authorize_host_name(host)
+                .and_then(|pending| pending.approve(&s, &ips));
+            match (two_phase, s.check_host(host, &ips)) {
                 (Ok(_), Decision::Allow) => {}
                 (Err(reason), Decision::Deny(denied)) => assert_eq!(reason, denied, "{host}"),
                 (a, b) => panic!("{host}: authorize {a:?} disagrees with check {b:?}"),
@@ -1209,5 +1408,389 @@ mod tests {
             assert!(!forbidden(edge), "{edge} must not be forbidden");
             assert_allow(vf().check_host("vf.com", &[ip(edge)]));
         }
+    }
+
+    /// Frozen copy of the one-phase implementation, kept as the reference for
+    /// the differential test. It must not be edited to follow the new code.
+    mod legacy {
+        use super::*;
+
+        type Authorized = (String, Vec<IpAddr>);
+
+        fn authorize_ip_literal(scope: &Scope, ip: IpAddr) -> Result<Authorized, String> {
+            if scope.excludes_ip(ip) {
+                Err(format!("address {ip} is excluded"))
+            } else if scope.explicitly_allows(ip) {
+                Ok((ip.to_string(), vec![ip]))
+            } else if forbidden_by_default(ip) {
+                Err(format!(
+                    "address {ip} is in a forbidden range and not explicitly allowed"
+                ))
+            } else {
+                Err(format!("address {ip} is not in scope"))
+            }
+        }
+
+        pub fn authorize_host(
+            scope: &Scope,
+            host: &str,
+            resolved_ips: &[IpAddr],
+        ) -> Result<Authorized, String> {
+            if let Some(ip) = parse_ip_literal(host) {
+                return authorize_ip_literal(scope, ip);
+            }
+            let name =
+                normalize_domain(host).map_err(|reason| format!("invalid host: {reason}"))?;
+            if name == "localhost" || name.ends_with(".localhost") {
+                return Err("localhost is never allowed".to_string());
+            }
+            if scope.exclude.matches_name(&name) {
+                return Err(format!("host {name} is excluded"));
+            }
+            if !scope.allow.matches_name(&name) {
+                return Err(format!("host {name} is not in scope"));
+            }
+            if resolved_ips.is_empty() {
+                return Err(format!("host {name} has no resolved addresses"));
+            }
+            for &ip in resolved_ips {
+                if scope.excludes_ip(ip) {
+                    return Err(format!("host {name} resolves to {ip}, an excluded range"));
+                }
+                if !scope.explicitly_allows(ip) && forbidden_by_default(ip) {
+                    return Err(format!(
+                        "host {name} resolves to {ip}, a forbidden range not explicitly allowed"
+                    ));
+                }
+            }
+            Ok((name, resolved_ips.to_vec()))
+        }
+
+        pub fn authorize_url(
+            scope: &Scope,
+            url: &str,
+            resolved_ips: &[IpAddr],
+        ) -> Result<Approved, String> {
+            if url
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+            {
+                return Err("url contains control, whitespace or backslash characters".to_string());
+            }
+            if !url.is_ascii() {
+                return Err("url contains non-ASCII characters".to_string());
+            }
+            let authority = url_authority(url);
+            if authority.contains('%') {
+                return Err("percent sign in url authority is not allowed".to_string());
+            }
+            let parsed = Url::parse(url).map_err(|e| format!("unparsable url: {e}"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(format!("scheme {} is not allowed", parsed.scheme()));
+            }
+            if authority.contains('@')
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err("userinfo in url is not allowed".to_string());
+            }
+            let port = match parsed.port_or_known_default() {
+                Some(port) if scope.ports.contains(&port) => port,
+                Some(port) => return Err(format!("port {port} is not allowed")),
+                None => return Err("url has no usable port".to_string()),
+            };
+            let (host, ips) = match parsed.host() {
+                Some(Host::Domain(domain)) => authorize_host(scope, domain, resolved_ips)?,
+                Some(Host::Ipv4(ip)) => authorize_ip_literal(scope, IpAddr::V4(ip))?,
+                Some(Host::Ipv6(ip)) => authorize_ip_literal(scope, IpAddr::V6(ip))?,
+                None => return Err("url has no host".to_string()),
+            };
+            Ok(Approved { host, port, ips })
+        }
+    }
+
+    fn ips(list: &[&str]) -> Vec<IpAddr> {
+        list.iter().map(|s| ip(s)).collect()
+    }
+
+    fn rich() -> Scope {
+        scope(&[
+            "vf.com",
+            "*.example.com",
+            "!admin.example.com",
+            "!*.internal.example.com",
+            "10.0.0.0/8",
+            "!10.1.0.0/16",
+            "93.184.216.0/24",
+            "2001:db8::/32",
+            "!2001:db8:1::/48",
+            "127.0.0.0/8",
+            "!127.0.0.2",
+        ])
+        .with_ports(&[80, 443, 8443])
+    }
+
+    fn differential_scopes() -> Vec<(&'static str, Scope)> {
+        vec![
+            ("empty", Scope::new::<&str>(&[]).unwrap()),
+            ("vf", vf()),
+            ("rich", rich()),
+        ]
+    }
+
+    #[test]
+    fn two_phase_api_matches_the_one_phase_reference_on_urls() {
+        let cases: Vec<(&str, Vec<IpAddr>)> = vec![
+            ("https://vf.com/", ips(&[PUBLIC])),
+            ("https://vf.com/", ips(&[])),
+            ("https://vf.com/", ips(&["10.0.0.1"])),
+            ("https://vf.com/", ips(&[PUBLIC, "10.0.0.1"])),
+            ("https://vf.com/", ips(&["::ffff:127.0.0.1"])),
+            ("https://vf.com/", ips(&["64:ff9b::7f00:1"])),
+            (
+                "https://vf.com/",
+                ips(&["2001:0:4136:e378:8000:63bf:3fff:fdd2"]),
+            ),
+            ("https://vf.com/", ips(&["2001:db8::1"])),
+            ("https://vf.com/", ips(&["2001:db8:1::1"])),
+            ("https://vf.com/", ips(&["10.1.2.3"])),
+            ("https://vf.com/", ips(&["127.0.0.2"])),
+            ("https://VF.COM./x", ips(&[PUBLIC])),
+            ("https://evil-vf.com/", ips(&[PUBLIC])),
+            ("https://vf.com.evil.com/", ips(&[PUBLIC])),
+            ("https://vf.com@evil.com/", ips(&[PUBLIC])),
+            ("https://user:pw@vf.com/", ips(&[PUBLIC])),
+            ("https://a.example.com/", ips(&[PUBLIC])),
+            ("https://example.com/", ips(&[PUBLIC])),
+            ("https://admin.example.com/", ips(&[PUBLIC])),
+            ("https://x.internal.example.com/", ips(&[PUBLIC])),
+            ("http://93.184.216.34/", ips(&[])),
+            ("http://93.184.216.34/", ips(&["10.0.0.1"])),
+            ("http://10.1.2.3/", ips(&[])),
+            ("http://10.2.3.4/", ips(&[])),
+            ("http://127.0.0.1/", ips(&[])),
+            ("http://127.0.0.2/", ips(&[])),
+            ("http://[::1]/", ips(&[])),
+            ("http://[2001:db8::1]/", ips(&[])),
+            ("http://[2001:db8:1::1]/", ips(&[])),
+            ("http://[::ffff:127.0.0.1]/", ips(&[])),
+            ("http://2130706433/", ips(&["127.0.0.1"])),
+            ("http://169.254.169.254/", ips(&[])),
+            ("ftp://vf.com/", ips(&[PUBLIC])),
+            ("https://vf.com:8443/", ips(&[PUBLIC])),
+            ("https://vf.com:22/", ips(&[PUBLIC])),
+            ("https://%76f.com/", ips(&[PUBLIC])),
+            ("https://vf\u{3002}com/", ips(&[PUBLIC])),
+            ("https://vf.com/a%20b", ips(&[PUBLIC])),
+            ("http://[fe80::1%25eth0]/", ips(&[])),
+            ("https://localhost/", ips(&["127.0.0.1"])),
+            ("https://foo.localhost/", ips(&[PUBLIC])),
+            ("https://vf.com\\@evil.com/", ips(&[PUBLIC])),
+            ("https://xn--bcher-kva.de/", ips(&[PUBLIC])),
+            ("https:///path", ips(&[PUBLIC])),
+            ("not a url", ips(&[])),
+            ("", ips(&[])),
+        ];
+        assert!(cases.len() >= 30);
+        for (name, s) in differential_scopes() {
+            for (url, addrs) in &cases {
+                let old = legacy::authorize_url(&s, url, addrs);
+                let new = s.authorize_url(url, addrs);
+                assert_eq!(old, new, "scope {name}, url {url:?}, ips {addrs:?}");
+
+                let composed = s
+                    .authorize_url_name(url)
+                    .and_then(|pending| pending.approve(&s, addrs));
+                assert_eq!(old, composed, "scope {name}, url {url:?}, ips {addrs:?}");
+
+                let decision = match &old {
+                    Ok(_) => Decision::Allow,
+                    Err(reason) => Decision::Deny(reason.clone()),
+                };
+                assert_eq!(
+                    decision,
+                    s.check_url(url, addrs),
+                    "scope {name}, url {url:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_phase_api_matches_the_one_phase_reference_on_hosts() {
+        let cases: Vec<(&str, Vec<IpAddr>)> = vec![
+            ("vf.com", ips(&[PUBLIC])),
+            ("vf.com", ips(&[])),
+            ("VF.COM.", ips(&[PUBLIC])),
+            ("vf.com", ips(&["169.254.169.254"])),
+            ("vf.com", ips(&["fd00::1"])),
+            ("vf.com", ips(&["::ffff:10.1.2.3"])),
+            ("vf.com", ips(&["::ffff:0:7f00:1"])),
+            ("vf.com", ips(&[PUBLIC, "2001:db8::1"])),
+            ("vf.com", ips(&["2001:db8::1", PUBLIC, "2001:db8::1"])),
+            ("evil-vf.com", ips(&[PUBLIC])),
+            ("vf.com.evil.com", ips(&[PUBLIC])),
+            ("vf.com@evil.com", ips(&[PUBLIC])),
+            ("a.example.com", ips(&[PUBLIC])),
+            ("A.B.Example.COM.", ips(&[PUBLIC])),
+            ("example.com", ips(&[PUBLIC])),
+            ("admin.example.com", ips(&[PUBLIC])),
+            ("x.internal.example.com", ips(&[PUBLIC])),
+            ("internal.example.com", ips(&[PUBLIC])),
+            ("localhost", ips(&["127.0.0.1"])),
+            ("foo.localhost", ips(&[PUBLIC])),
+            ("", ips(&[PUBLIC])),
+            (" vf.com", ips(&[PUBLIC])),
+            ("vf.com\n", ips(&[PUBLIC])),
+            ("vf_com.com", ips(&[PUBLIC])),
+            ("b\u{fc}cher.de", ips(&[PUBLIC])),
+            ("xn--bcher-kva.de", ips(&[PUBLIC])),
+            ("93.184.216.34", ips(&[])),
+            ("10.1.2.3", ips(&[])),
+            ("10.2.3.4", ips(&[])),
+            ("127.0.0.1", ips(&[])),
+            ("127.0.0.2", ips(&[])),
+            ("169.254.169.254", ips(&[])),
+            ("::1", ips(&[])),
+            ("[::1]", ips(&[])),
+            ("2001:db8::1", ips(&[])),
+            ("2001:db8:1::1", ips(&[])),
+            ("::ffff:127.0.0.1", ips(&[])),
+            ("2130706433", ips(&["127.0.0.1"])),
+            ("0x7f.1", ips(&["127.0.0.1"])),
+        ];
+        assert!(cases.len() >= 30);
+        for (name, s) in differential_scopes() {
+            for (host, addrs) in &cases {
+                let old = legacy::authorize_host(&s, host, addrs);
+                let composed = s
+                    .authorize_host_name(host)
+                    .and_then(|pending| pending.approve(&s, addrs));
+                match (&old, &composed) {
+                    (Ok((h, i)), Ok(approved)) => {
+                        assert_eq!(h, &approved.host, "scope {name}, host {host:?}");
+                        assert_eq!(i, &approved.ips, "scope {name}, host {host:?}");
+                    }
+                    (Err(a), Err(b)) => assert_eq!(a, b, "scope {name}, host {host:?}"),
+                    _ => panic!("scope {name}, host {host:?}: {old:?} vs {composed:?}"),
+                }
+                let decision = match &old {
+                    Ok(_) => Decision::Allow,
+                    Err(reason) => Decision::Deny(reason.clone()),
+                };
+                assert_eq!(
+                    decision,
+                    s.check_host(host, addrs),
+                    "scope {name}, host {host:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase_one_refuses_names_without_being_given_any_address() {
+        let s = rich();
+        for url in [
+            "https://evil.com/",
+            "https://evil-vf.com/",
+            "https://vf.com.evil.com/",
+            "https://example.com/",
+            "https://admin.example.com/",
+            "https://x.internal.example.com/",
+            "https://localhost/",
+            "https://foo.localhost/",
+            "ftp://vf.com/",
+            "https://vf.com:22/",
+            "https://u@vf.com/",
+            "https://%76f.com/",
+            "https://xn--bcher-kva.de/",
+            "http://93.184.217.1/",
+            "http://10.1.2.3/",
+            "http://127.0.0.2/",
+        ] {
+            assert!(s.authorize_url_name(url).is_err(), "{url}");
+        }
+        for host in [
+            "evil.com",
+            "evil-vf.com",
+            "example.com",
+            "admin.example.com",
+            "localhost",
+            "",
+            "bad host",
+            "10.1.2.3",
+        ] {
+            assert!(s.authorize_host_name(host).is_err(), "{host:?}");
+        }
+
+        let err = s.authorize_url_name("https://evil.com/").unwrap_err();
+        assert!(err.contains("not in scope"), "{err}");
+        let err = s.authorize_host_name("admin.example.com").unwrap_err();
+        assert!(err.contains("excluded"), "{err}");
+    }
+
+    #[test]
+    fn phase_one_does_not_judge_addresses() {
+        let s = vf();
+        let pending = s.authorize_url_name("https://VF.com./x").unwrap();
+        assert_eq!(pending.host(), "vf.com");
+        assert_eq!(pending.port(), 443);
+
+        let err = pending.clone().approve(&s, &[]).unwrap_err();
+        assert!(err.contains("no resolved addresses"), "{err}");
+        let err = pending
+            .clone()
+            .approve(&s, &ips(&["10.0.0.1"]))
+            .unwrap_err();
+        assert!(err.contains("10.0.0.1"), "{err}");
+        let approved = pending.approve(&s, &ips(&[PUBLIC])).unwrap();
+        assert_eq!(approved.ips, ips(&[PUBLIC]));
+
+        let host = s.authorize_host_name("VF.COM.").unwrap();
+        assert_eq!(host.host(), "vf.com");
+        assert!(host.clone().approve(&s, &[]).is_err());
+        let approved = host.approve(&s, &ips(&[PUBLIC])).unwrap();
+        assert_eq!(
+            (approved.host.as_str(), approved.ips),
+            ("vf.com", ips(&[PUBLIC]))
+        );
+    }
+
+    #[test]
+    fn literal_gets_its_full_decision_in_phase_one() {
+        let s = rich();
+        assert!(s.authorize_url_name("http://93.184.217.1/").is_err());
+        assert!(s.authorize_host_name("8.8.8.8").is_err());
+
+        let pending = s.authorize_url_name("http://93.184.216.34:80/").unwrap();
+        assert_eq!(pending.host(), "93.184.216.34");
+        assert_eq!(pending.port(), 80);
+        let approved = pending.approve(&s, &ips(&["10.0.0.1"])).unwrap();
+        assert_eq!(approved.ips, ips(&["93.184.216.34"]));
+
+        let pending = s.authorize_host_name("[2001:db8::1]").unwrap();
+        assert_eq!(pending.host(), "2001:db8::1");
+        assert_eq!(pending.approve(&s, &[]).unwrap().ips, ips(&["2001:db8::1"]));
+    }
+
+    #[test]
+    fn pending_target_is_bound_to_the_scope_that_issued_it() {
+        let a = scope(&["vf.com"]);
+        let b = scope(&["vf.com"]);
+        let pending = a.authorize_url_name("https://vf.com/").unwrap();
+        let err = pending.clone().approve(&b, &ips(&[PUBLIC])).unwrap_err();
+        assert!(err.contains("different scope"), "{err}");
+        assert!(pending.approve(&a, &ips(&[PUBLIC])).is_ok());
+
+        let host = a.authorize_host_name("vf.com").unwrap();
+        assert!(host.approve(&b, &ips(&[PUBLIC])).is_err());
+
+        let same = a.clone();
+        let pending = a.authorize_url_name("https://vf.com/").unwrap();
+        assert!(pending.approve(&same, &ips(&[PUBLIC])).is_ok());
+
+        let reconfigured = a.clone().with_ports(&[8443]);
+        let pending = a.authorize_url_name("https://vf.com/").unwrap();
+        assert!(pending.approve(&reconfigured, &ips(&[PUBLIC])).is_err());
     }
 }
