@@ -16,9 +16,11 @@
 //!
 //! Length prefixes remove any ambiguity between adjacent fields. Canonical
 //! `details` is compact JSON with object keys sorted bytewise, no whitespace,
-//! strings escaped with a fixed minimal scheme, and numbers rendered by
-//! `serde_json`. Callers that need hashes to stay stable across `serde_json`
-//! upgrades should keep floats out of `details`.
+//! strings escaped with a fixed minimal scheme, and numbers as plain decimal
+//! integers. [`AuditLog::append`] refuses any `details` containing a floating
+//! point number (at any depth) with [`AuditError::FloatInDetails`], because
+//! float rendering is not something a hash should depend on. Encode fractional
+//! values as strings or scaled integers.
 //!
 //! The hash is not derived from the raw line, so whitespace or key order in the
 //! stored JSON is irrelevant to verification, but unknown fields are rejected.
@@ -32,10 +34,15 @@
 //!
 //! # Concurrency
 //!
-//! One writer per file. No file locking is performed, so two processes
-//! appending concurrently will fork the chain and the next open will refuse it.
+//! One writer per file. [`AuditLog::open`] takes an exclusive lock with
+//! `File::try_lock` (stable since Rust 1.89) and holds it until the log is
+//! dropped. A second open of the same file, from this or another process,
+//! fails with [`AuditError::Locked`]. The lock is advisory on Unix, so a
+//! process that ignores it can still write and fork the chain, in which case
+//! the next open refuses the journal. On Windows the lock is mandatory, so
+//! [`verify`] on a path held by an open `AuditLog` can fail with an I/O error.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
@@ -58,6 +65,10 @@ pub enum AuditError {
     Serialize(#[from] serde_json::Error),
     #[error("audit log is poisoned by an earlier write failure, reopen it")]
     Poisoned,
+    #[error("audit log is locked by another handle or process")]
+    Locked,
+    #[error("audit details must not contain floating point numbers")]
+    FloatInDetails,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +170,15 @@ pub fn compute_hash(
     hex::encode(hasher.finalize())
 }
 
+fn contains_float(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.is_f64(),
+        Value::Array(items) => items.iter().any(contains_float),
+        Value::Object(map) => map.values().any(contains_float),
+        Value::Null | Value::Bool(_) | Value::String(_) => false,
+    }
+}
+
 fn check_entry(entry: &Entry, expected_index: u64, prev_hash: &str) -> Result<(), AuditError> {
     let corrupt = |reason| AuditError::Corrupt {
         index: expected_index,
@@ -188,7 +208,10 @@ fn check_entry(entry: &Entry, expected_index: u64, prev_hash: &str) -> Result<()
 ///
 /// A missing file is an I/O error, an empty file is a valid empty journal.
 pub fn verify(path: impl AsRef<Path>) -> Result<Verified, AuditError> {
-    let mut reader = BufReader::new(File::open(path)?);
+    verify_reader(BufReader::new(File::open(path)?))
+}
+
+fn verify_reader(mut reader: impl BufRead) -> Result<Verified, AuditError> {
     let mut head_hash = GENESIS_HASH.to_string();
     let mut entries: u64 = 0;
     let mut line = Vec::new();
@@ -223,12 +246,22 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
-    /// Opens or creates the journal. An existing journal is fully verified
-    /// first and a corrupt one is refused.
+    /// Opens or creates the journal under an exclusive lock. An existing
+    /// journal is fully verified first and a corrupt one is refused.
+    ///
+    /// The journal is verified through the locked handle itself, so the check
+    /// and the later appends see the same file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
-        let path = path.as_ref();
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        let verified = verify(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => AuditError::Locked,
+            TryLockError::Error(e) => AuditError::Io(e),
+        })?;
+        let verified = verify_reader(BufReader::new(&file))?;
         Ok(Self {
             file,
             next_index: verified.entries,
@@ -238,6 +271,10 @@ impl AuditLog {
     }
 
     /// Appends one entry and fsyncs before returning.
+    ///
+    /// `details` must not contain floating point numbers at any depth: that is
+    /// refused with [`AuditError::FloatInDetails`] before anything is written,
+    /// and the log stays usable.
     ///
     /// After an I/O failure the file may hold a partial line, so the handle is
     /// poisoned and further appends are refused until the journal is reopened
@@ -251,6 +288,9 @@ impl AuditLog {
     ) -> Result<Entry, AuditError> {
         if self.poisoned {
             return Err(AuditError::Poisoned);
+        }
+        if contains_float(&details) {
+            return Err(AuditError::FloatInDetails);
         }
         let hash = compute_hash(
             self.next_index,
@@ -589,5 +629,91 @@ mod tests {
             log.append(1, "a", "b", json!(null)),
             Err(AuditError::Poisoned)
         ));
+    }
+
+    #[test]
+    fn float_details_are_refused_without_side_effects() {
+        let file = TempFile::new();
+        let mut log = AuditLog::open(&file.0).unwrap();
+        let first = log.append(1, "a", "b", json!({"n": 1})).unwrap();
+        let before = fs::read(&file.0).unwrap();
+
+        for details in [
+            json!(1.5),
+            json!({"x": 0.1}),
+            json!([1, 2, 3.0]),
+            json!({"outer": {"inner": [1, {"deep": 2.5}]}}),
+            json!([[[1.0]]]),
+            json!({"big": 1e300}),
+        ] {
+            assert!(matches!(
+                log.append(2, "a", "b", details.clone()),
+                Err(AuditError::FloatInDetails)
+            ));
+        }
+
+        assert_eq!(fs::read(&file.0).unwrap(), before);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.head_hash(), first.hash);
+
+        let next = log
+            .append(3, "a", "b", json!({"ok": [1, -2, u64::MAX]}))
+            .unwrap();
+        assert_eq!(next.index, 1);
+        assert_eq!(next.prev_hash, first.hash);
+        drop(log);
+        assert_eq!(verify(&file.0).unwrap().entries, 2);
+    }
+
+    #[test]
+    fn integers_strings_and_nesting_are_accepted() {
+        let file = TempFile::new();
+        let mut log = AuditLog::open(&file.0).unwrap();
+        let details = json!({
+            "i": -5,
+            "u": u64::MAX,
+            "s": "1.5",
+            "b": true,
+            "n": null,
+            "a": [1, [2, {"k": 3}]],
+        });
+        log.append(1, "a", "b", details).unwrap();
+    }
+
+    #[test]
+    fn second_open_of_the_same_file_fails_while_locked() {
+        let file = TempFile::new();
+        let first = AuditLog::open(&file.0).unwrap();
+        match AuditLog::open(&file.0) {
+            Err(AuditError::Locked) => {}
+            Ok(_) => panic!("second open succeeded while the first handle is alive"),
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+        assert_eq!(
+            AuditError::Locked.to_string(),
+            "audit log is locked by another handle or process"
+        );
+        drop(first);
+        AuditLog::open(&file.0).unwrap();
+    }
+
+    #[test]
+    fn failed_second_open_does_not_disturb_the_first_writer() {
+        let file = TempFile::new();
+        let mut first = AuditLog::open(&file.0).unwrap();
+        first.append(1, "a", "b", json!({})).unwrap();
+        assert!(matches!(AuditLog::open(&file.0), Err(AuditError::Locked)));
+        first.append(2, "a", "b", json!({})).unwrap();
+        drop(first);
+        assert_eq!(verify(&file.0).unwrap().entries, 2);
+    }
+
+    #[test]
+    fn locked_reopen_still_verifies_existing_entries() {
+        let file = TempFile::new();
+        let entries = build(&file, 3);
+        let log = AuditLog::open(&file.0).unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log.head_hash(), entries[2].hash);
     }
 }

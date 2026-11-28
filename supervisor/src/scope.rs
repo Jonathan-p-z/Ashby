@@ -9,6 +9,19 @@
 //! * `*.vf.com`: any depth of subdomain, never `vf.com` itself. At least two
 //!   labels must follow the wildcard (`*.com` is rejected).
 //! * `203.0.113.0/24`, `2001:db8::/32`: CIDR ranges. A bare IP is a host range.
+//! * `!<rule>`: exclusion, using the same three forms (`!admin.vf.com`,
+//!   `!*.internal.vf.com`, `!10.1.0.0/16`).
+//!
+//! # Exclusions
+//!
+//! An exclusion always wins over an allow rule, whatever the order of the
+//! rules: over exact and wildcard names, over explicit CIDR rules, and for IP
+//! literals. `!*.x.com` excludes subdomains of `x.com` but not `x.com` itself.
+//! An exclusion never allows anything: with only exclusions configured, every
+//! host is still denied. Excluded CIDR ranges are matched against each
+//! resolved address and also against any IPv4 address embedded in it
+//! (IPv4-mapped, SIIT, NAT64, 6to4), so an exclusion cannot be bypassed by an
+//! alternate encoding of the same address.
 //!
 //! # Address policy
 //!
@@ -19,14 +32,21 @@
 //! are allowed only when an explicit CIDR rule covers them, and any addresses
 //! passed alongside a literal are ignored.
 //!
-//! Forbidden by default: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`,
+//! Forbidden by default, IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`,
 //! `127.0.0.0/8`, `169.254.0.0/16` (includes the cloud metadata address),
-//! `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`,
-//! `224.0.0.0/4`, `240.0.0.0/4`, `::/96` (unspecified, loopback, IPv4
-//! compatible), `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`. IPv6
-//! addresses embedding an IPv4 address (`::ffff:a.b.c.d`, `64:ff9b::/96`,
-//! `2002::/16`) are also judged by the embedded IPv4 address. Only the
-//! IPv4-mapped form is matched against explicit IPv4 CIDR rules.
+//! `172.16.0.0/12`, `192.0.0.0/24`, `192.88.99.0/24`, `192.168.0.0/16`,
+//! `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`.
+//!
+//! Forbidden by default, IPv6: `::/96` (unspecified, loopback, IPv4
+//! compatible), `100::/64` (discard), `2001::/32` (Teredo, the whole block),
+//! `64:ff9b:1::/48` (local-use NAT64), `fc00::/7`, `fe80::/10`, `fec0::/10`,
+//! `ff00::/8`. IPv6 addresses embedding an IPv4 address (`::ffff:a.b.c.d`,
+//! `::ffff:0:a.b.c.d` SIIT, `64:ff9b::/96`, `2002::/16`) are also judged by the
+//! embedded IPv4 address. Only the IPv4-mapped form is matched against
+//! explicit IPv4 CIDR rules.
+//!
+//! The documentation and test ranges `203.0.113.0/24`, `198.51.100.0/24` and
+//! `2001:db8::/32` are deliberately not forbidden.
 //!
 //! # Host syntax
 //!
@@ -46,12 +66,23 @@
 //!
 //! # URLs
 //!
-//! [`Scope::check_url`] accepts only `http` and `https`, no userinfo, and a
-//! port in the configured list (default 80 and 443; a missing port means the
-//! scheme default). Inputs containing whitespace, control characters or
-//! backslashes are rejected before parsing because parsers disagree on them.
-//! The caller must connect to the host as parsed by the `url` crate, not to a
-//! separately extracted string.
+//! [`Scope::authorize_url`] (and [`Scope::check_url`] on top of it) accepts
+//! only `http` and `https`, no userinfo, and a port in the configured list
+//! (default 80 and 443; a missing port means the scheme default).
+//!
+//! Before parsing, the whole input is rejected if it contains whitespace,
+//! control characters, backslashes or any non-ASCII byte, and the authority
+//! (between `//` and the first `/`, `?` or `#`) is rejected if it contains
+//! `%`. Parsers disagree on these inputs, and they are how percent-encoded or
+//! ideographic-dot hosts and IPv6 zone identifiers slip past naive checks.
+//! `%` stays legal in the path, query and fragment.
+//!
+//! # Connecting without TOCTOU
+//!
+//! [`Approved`] is the only thing the caller should connect with: dial exactly
+//! `ips` on `port`, and use `host` for the `Host` header and TLS server name.
+//! Resolving the name again, or re-parsing the URL string, reopens the gap
+//! between the check and the connection.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -73,23 +104,46 @@ impl Decision {
     }
 }
 
+/// A validated target. Connect to `ips` on `port` and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approved {
+    /// Normalized host as parsed by the `url` crate. For an IP literal this is
+    /// the address without brackets.
+    pub host: String,
+    /// Effective port (the scheme default when the URL has none).
+    pub port: u16,
+    /// Exactly the addresses that were validated, in the order given. For an
+    /// IP literal, the literal itself.
+    pub ips: Vec<IpAddr>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ScopeError {
     #[error("invalid scope rule {rule:?}: {reason}")]
     InvalidRule { rule: String, reason: &'static str },
 }
 
-#[derive(Debug, Clone)]
-pub struct Scope {
+#[derive(Debug, Clone, Default)]
+struct RuleSet {
     exact: HashSet<String>,
     wildcard_suffixes: Vec<String>,
     cidrs: Vec<IpNet>,
+}
+
+enum Rule {
+    Exact(String),
+    Wildcard(String),
+    Cidr(IpNet),
+}
+
+#[derive(Debug, Clone)]
+pub struct Scope {
+    allow: RuleSet,
+    exclude: RuleSet,
     ports: Vec<u16>,
 }
 
-fn deny(reason: impl Into<String>) -> Decision {
-    Decision::Deny(reason.into())
-}
+type Authorized = (String, Vec<IpAddr>);
 
 fn normalize_domain(host: &str) -> Result<String, &'static str> {
     if host.is_empty() {
@@ -148,9 +202,53 @@ fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     inner.parse().ok()
 }
 
+fn parse_rule(rule: &str) -> Result<Rule, &'static str> {
+    if rule.contains('/') {
+        rule.parse::<IpNet>()
+            .map(Rule::Cidr)
+            .map_err(|_| "invalid CIDR")
+    } else if let Ok(ip) = rule.parse::<IpAddr>() {
+        Ok(Rule::Cidr(IpNet::from(ip)))
+    } else if let Some(rest) = rule.strip_prefix("*.") {
+        let suffix = normalize_domain(rest)?;
+        if !suffix.contains('.') {
+            return Err("wildcard needs at least two labels after '*.'");
+        }
+        Ok(Rule::Wildcard(suffix))
+    } else {
+        normalize_domain(rule).map(Rule::Exact)
+    }
+}
+
+fn wildcard_matches(name: &str, suffix: &str) -> bool {
+    name.len() > suffix.len() + 1
+        && name.ends_with(suffix)
+        && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
+}
+
+impl RuleSet {
+    fn insert(&mut self, rule: Rule) {
+        match rule {
+            Rule::Exact(name) => {
+                self.exact.insert(name);
+            }
+            Rule::Wildcard(suffix) => self.wildcard_suffixes.push(suffix),
+            Rule::Cidr(net) => self.cidrs.push(net),
+        }
+    }
+
+    fn matches_name(&self, name: &str) -> bool {
+        self.exact.contains(name)
+            || self
+                .wildcard_suffixes
+                .iter()
+                .any(|suffix| wildcard_matches(name, suffix))
+    }
+}
+
 fn v4_forbidden(ip: Ipv4Addr) -> bool {
     // (network, prefix length)
-    const RANGES: [(u32, u32); 11] = [
+    const RANGES: [(u32, u32); 12] = [
         (0x0000_0000, 8),  // 0.0.0.0/8
         (0x0A00_0000, 8),  // 10.0.0.0/8
         (0x6440_0000, 10), // 100.64.0.0/10
@@ -158,6 +256,7 @@ fn v4_forbidden(ip: Ipv4Addr) -> bool {
         (0xA9FE_0000, 16), // 169.254.0.0/16
         (0xAC10_0000, 12), // 172.16.0.0/12
         (0xC000_0000, 24), // 192.0.0.0/24
+        (0xC058_6300, 24), // 192.88.99.0/24
         (0xC0A8_0000, 16), // 192.168.0.0/16
         (0xC612_0000, 15), // 198.18.0.0/15
         (0xE000_0000, 4),  // 224.0.0.0/4
@@ -171,12 +270,15 @@ fn v4_forbidden(ip: Ipv4Addr) -> bool {
 }
 
 fn v6_forbidden(ip: Ipv6Addr) -> bool {
-    const RANGES: [(u128, u32); 5] = [
-        (0, 96),             // ::/96
-        (0xFC00 << 112, 7),  // fc00::/7
-        (0xFE80 << 112, 10), // fe80::/10
-        (0xFEC0 << 112, 10), // fec0::/10
-        (0xFF00 << 112, 8),  // ff00::/8
+    const RANGES: [(u128, u32); 8] = [
+        (0, 96),                      // ::/96
+        (0x0100 << 112, 64),          // 100::/64
+        (0x2001 << 112, 32),          // 2001::/32
+        (0x0064_ff9b_0001 << 80, 48), // 64:ff9b:1::/48
+        (0xFC00 << 112, 7),           // fc00::/7
+        (0xFE80 << 112, 10),          // fe80::/10
+        (0xFEC0 << 112, 10),          // fec0::/10
+        (0xFF00 << 112, 8),           // ff00::/8
     ];
     let addr = u128::from(ip);
     RANGES.iter().any(|&(net, prefix)| {
@@ -185,26 +287,23 @@ fn v6_forbidden(ip: Ipv6Addr) -> bool {
     })
 }
 
+fn v4_from_segments(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+}
+
 fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return Some(v4);
     }
     let s = ip.segments();
     if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        return Some(Ipv4Addr::new(
-            (s[6] >> 8) as u8,
-            s[6] as u8,
-            (s[7] >> 8) as u8,
-            s[7] as u8,
-        ));
+        return Some(v4_from_segments(s[6], s[7]));
+    }
+    if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some(v4_from_segments(s[6], s[7]));
     }
     if s[0] == 0x2002 {
-        return Some(Ipv4Addr::new(
-            (s[1] >> 8) as u8,
-            s[1] as u8,
-            (s[2] >> 8) as u8,
-            s[2] as u8,
-        ));
+        return Some(v4_from_segments(s[1], s[2]));
     }
     None
 }
@@ -216,12 +315,20 @@ fn forbidden_by_default(ip: IpAddr) -> bool {
     }
 }
 
+fn url_authority(url: &str) -> &str {
+    url.split_once(':')
+        .map_or("", |(_, rest)| rest)
+        .trim_start_matches('/')
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+}
+
 impl Scope {
     pub fn new<S: AsRef<str>>(rules: &[S]) -> Result<Self, ScopeError> {
         let mut scope = Scope {
-            exact: HashSet::new(),
-            wildcard_suffixes: Vec::new(),
-            cidrs: Vec::new(),
+            allow: RuleSet::default(),
+            exclude: RuleSet::default(),
             ports: DEFAULT_PORTS.to_vec(),
         };
         for rule in rules {
@@ -235,35 +342,21 @@ impl Scope {
         self
     }
 
-    fn add_rule(&mut self, rule: &str) -> Result<(), ScopeError> {
-        let invalid = |reason| ScopeError::InvalidRule {
-            rule: rule.to_string(),
-            reason,
+    fn add_rule(&mut self, raw: &str) -> Result<(), ScopeError> {
+        let (excluded, body) = match raw.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
         };
-        if rule.contains('/') {
-            let net = rule.parse::<IpNet>().map_err(|_| invalid("invalid CIDR"))?;
-            self.cidrs.push(net);
-        } else if let Ok(ip) = rule.parse::<IpAddr>() {
-            self.cidrs.push(IpNet::from(ip));
-        } else if let Some(rest) = rule.strip_prefix("*.") {
-            let suffix = normalize_domain(rest).map_err(invalid)?;
-            if !suffix.contains('.') {
-                return Err(invalid("wildcard needs at least two labels after '*.'"));
-            }
-            self.wildcard_suffixes.push(suffix);
+        let rule = parse_rule(body).map_err(|reason| ScopeError::InvalidRule {
+            rule: raw.to_string(),
+            reason,
+        })?;
+        if excluded {
+            self.exclude.insert(rule);
         } else {
-            self.exact.insert(normalize_domain(rule).map_err(invalid)?);
+            self.allow.insert(rule);
         }
         Ok(())
-    }
-
-    fn name_allowed(&self, name: &str) -> bool {
-        self.exact.contains(name)
-            || self.wildcard_suffixes.iter().any(|suffix| {
-                name.len() > suffix.len() + 1
-                    && name.ends_with(suffix.as_str())
-                    && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
-            })
     }
 
     fn explicitly_allows(&self, ip: IpAddr) -> bool {
@@ -271,84 +364,117 @@ impl Scope {
             IpAddr::V6(a) => a.to_ipv4_mapped().map(IpAddr::V4),
             IpAddr::V4(_) => None,
         };
-        self.cidrs
+        self.allow
+            .cidrs
             .iter()
             .any(|net| net.contains(&ip) || mapped.is_some_and(|m| net.contains(&m)))
     }
 
-    fn check_ip_literal(&self, ip: IpAddr) -> Decision {
-        if self.explicitly_allows(ip) {
-            Decision::Allow
+    fn excludes_ip(&self, ip: IpAddr) -> bool {
+        let embedded = match ip {
+            IpAddr::V6(a) => embedded_v4(a).map(IpAddr::V4),
+            IpAddr::V4(_) => None,
+        };
+        self.exclude
+            .cidrs
+            .iter()
+            .any(|net| net.contains(&ip) || embedded.is_some_and(|e| net.contains(&e)))
+    }
+
+    fn authorize_ip_literal(&self, ip: IpAddr) -> Result<Authorized, String> {
+        if self.excludes_ip(ip) {
+            Err(format!("address {ip} is excluded"))
+        } else if self.explicitly_allows(ip) {
+            Ok((ip.to_string(), vec![ip]))
         } else if forbidden_by_default(ip) {
-            deny(format!(
+            Err(format!(
                 "address {ip} is in a forbidden range and not explicitly allowed"
             ))
         } else {
-            deny(format!("address {ip} is not in scope"))
+            Err(format!("address {ip} is not in scope"))
         }
     }
 
-    /// Checks a hostname (or IP literal) together with its resolved addresses.
-    pub fn check_host(&self, host: &str, resolved_ips: &[IpAddr]) -> Decision {
+    fn authorize_host(&self, host: &str, resolved_ips: &[IpAddr]) -> Result<Authorized, String> {
         if let Some(ip) = parse_ip_literal(host) {
-            return self.check_ip_literal(ip);
+            return self.authorize_ip_literal(ip);
         }
-        let name = match normalize_domain(host) {
-            Ok(name) => name,
-            Err(reason) => return deny(format!("invalid host: {reason}")),
-        };
+        let name = normalize_domain(host).map_err(|reason| format!("invalid host: {reason}"))?;
         if name == "localhost" || name.ends_with(".localhost") {
-            return deny("localhost is never allowed");
+            return Err("localhost is never allowed".to_string());
         }
-        if !self.name_allowed(&name) {
-            return deny(format!("host {name} is not in scope"));
+        if self.exclude.matches_name(&name) {
+            return Err(format!("host {name} is excluded"));
+        }
+        if !self.allow.matches_name(&name) {
+            return Err(format!("host {name} is not in scope"));
         }
         if resolved_ips.is_empty() {
-            return deny(format!("host {name} has no resolved addresses"));
+            return Err(format!("host {name} has no resolved addresses"));
         }
         for &ip in resolved_ips {
+            if self.excludes_ip(ip) {
+                return Err(format!("host {name} resolves to {ip}, an excluded range"));
+            }
             if !self.explicitly_allows(ip) && forbidden_by_default(ip) {
-                return deny(format!(
+                return Err(format!(
                     "host {name} resolves to {ip}, a forbidden range not explicitly allowed"
                 ));
             }
         }
-        Decision::Allow
+        Ok((name, resolved_ips.to_vec()))
     }
 
-    pub fn check_url(&self, url: &str, resolved_ips: &[IpAddr]) -> Decision {
+    /// Checks a hostname (or IP literal) together with its resolved addresses.
+    pub fn check_host(&self, host: &str, resolved_ips: &[IpAddr]) -> Decision {
+        match self.authorize_host(host, resolved_ips) {
+            Ok(_) => Decision::Allow,
+            Err(reason) => Decision::Deny(reason),
+        }
+    }
+
+    /// Validates a URL and returns the exact target to connect to.
+    ///
+    /// `Err` carries the reason for the refusal.
+    pub fn authorize_url(&self, url: &str, resolved_ips: &[IpAddr]) -> Result<Approved, String> {
         if url
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
         {
-            return deny("url contains control, whitespace or backslash characters");
+            return Err("url contains control, whitespace or backslash characters".to_string());
         }
-        let parsed = match Url::parse(url) {
-            Ok(parsed) => parsed,
-            Err(e) => return deny(format!("unparsable url: {e}")),
-        };
+        if !url.is_ascii() {
+            return Err("url contains non-ASCII characters".to_string());
+        }
+        let authority = url_authority(url);
+        if authority.contains('%') {
+            return Err("percent sign in url authority is not allowed".to_string());
+        }
+        let parsed = Url::parse(url).map_err(|e| format!("unparsable url: {e}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return deny(format!("scheme {} is not allowed", parsed.scheme()));
+            return Err(format!("scheme {} is not allowed", parsed.scheme()));
         }
-        let after_scheme = url.split_once(':').map_or("", |(_, rest)| rest);
-        let authority = after_scheme
-            .trim_start_matches('/')
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("");
         if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
-            return deny("userinfo in url is not allowed");
+            return Err("userinfo in url is not allowed".to_string());
         }
-        match parsed.port_or_known_default() {
-            Some(port) if self.ports.contains(&port) => {}
-            Some(port) => return deny(format!("port {port} is not allowed")),
-            None => return deny("url has no usable port"),
-        }
-        match parsed.host() {
-            Some(Host::Domain(domain)) => self.check_host(domain, resolved_ips),
-            Some(Host::Ipv4(ip)) => self.check_ip_literal(IpAddr::V4(ip)),
-            Some(Host::Ipv6(ip)) => self.check_ip_literal(IpAddr::V6(ip)),
-            None => deny("url has no host"),
+        let port = match parsed.port_or_known_default() {
+            Some(port) if self.ports.contains(&port) => port,
+            Some(port) => return Err(format!("port {port} is not allowed")),
+            None => return Err("url has no usable port".to_string()),
+        };
+        let (host, ips) = match parsed.host() {
+            Some(Host::Domain(domain)) => self.authorize_host(domain, resolved_ips)?,
+            Some(Host::Ipv4(ip)) => self.authorize_ip_literal(IpAddr::V4(ip))?,
+            Some(Host::Ipv6(ip)) => self.authorize_ip_literal(IpAddr::V6(ip))?,
+            None => return Err("url has no host".to_string()),
+        };
+        Ok(Approved { host, port, ips })
+    }
+
+    pub fn check_url(&self, url: &str, resolved_ips: &[IpAddr]) -> Decision {
+        match self.authorize_url(url, resolved_ips) {
+            Ok(_) => Decision::Allow,
+            Err(reason) => Decision::Deny(reason),
         }
     }
 }
@@ -741,6 +867,347 @@ mod tests {
         match s.check_host("other.org", &[ip(PUBLIC)]) {
             Decision::Deny(reason) => assert!(reason.contains("not in scope"), "{reason}"),
             Decision::Allow => panic!("expected Deny"),
+        }
+    }
+
+    fn forbidden(s: &str) -> bool {
+        forbidden_by_default(ip(s))
+    }
+
+    #[test]
+    fn exclusion_beats_wildcard_allow() {
+        let s = scope(&["*.example.com", "!admin.example.com"]);
+        assert_deny(s.check_host("admin.example.com", &[ip(PUBLIC)]));
+        assert_allow(s.check_host("www.example.com", &[ip(PUBLIC)]));
+        // An exact exclusion covers only that name.
+        assert_allow(s.check_host("a.admin.example.com", &[ip(PUBLIC)]));
+        assert_deny(s.check_url("https://admin.example.com/", &[ip(PUBLIC)]));
+    }
+
+    #[test]
+    fn wildcard_exclusion_spares_its_apex() {
+        let s = scope(&["*.example.com", "!*.internal.example.com"]);
+        assert_deny(s.check_host("x.internal.example.com", &[ip(PUBLIC)]));
+        assert_deny(s.check_host("a.b.internal.example.com", &[ip(PUBLIC)]));
+        assert_allow(s.check_host("internal.example.com", &[ip(PUBLIC)]));
+        assert_allow(s.check_host("www.example.com", &[ip(PUBLIC)]));
+        assert_allow(s.check_host("xinternal.example.com", &[ip(PUBLIC)]));
+
+        let both = scope(&["x.com", "*.x.com", "!*.x.com"]);
+        assert_allow(both.check_host("x.com", &[ip(PUBLIC)]));
+        assert_deny(both.check_host("a.x.com", &[ip(PUBLIC)]));
+    }
+
+    #[test]
+    fn exclusion_beats_exact_allow_in_any_order() {
+        assert_deny(scope(&["vf.com", "!vf.com"]).check_host("vf.com", &[ip(PUBLIC)]));
+        assert_deny(scope(&["!vf.com", "vf.com"]).check_host("vf.com", &[ip(PUBLIC)]));
+    }
+
+    #[test]
+    fn exclusion_normalizes_case_and_trailing_dot() {
+        let s = scope(&["*.vf.com", "!ADMIN.vf.COM.", "!*.Dev.VF.com."]);
+        assert_deny(s.check_host("admin.vf.com", &[ip(PUBLIC)]));
+        assert_deny(s.check_host("Admin.VF.Com.", &[ip(PUBLIC)]));
+        assert_deny(s.check_host("x.dev.vf.com", &[ip(PUBLIC)]));
+        assert_deny(s.check_url("https://X.DEV.VF.COM./", &[ip(PUBLIC)]));
+        assert_allow(s.check_host("dev.vf.com", &[ip(PUBLIC)]));
+        assert_allow(s.check_host("www.vf.com", &[ip(PUBLIC)]));
+    }
+
+    #[test]
+    fn excluded_cidr_inside_broader_cidr() {
+        let s = scope(&["10.0.0.0/8", "!10.1.0.0/16"]);
+        assert_allow(s.check_host("10.0.255.255", &[]));
+        assert_deny(s.check_host("10.1.0.0", &[]));
+        assert_deny(s.check_host("10.1.2.3", &[]));
+        assert_deny(s.check_host("10.1.255.255", &[]));
+        assert_allow(s.check_host("10.2.0.0", &[]));
+        assert_allow(s.check_host("10.200.1.1", &[]));
+        assert_deny(s.check_url("http://10.1.2.3/", &[]));
+        assert_allow(s.check_url("http://10.2.3.4/", &[]));
+    }
+
+    #[test]
+    fn exclusion_beats_explicit_cidr_for_named_hosts_and_literals() {
+        let s = scope(&["vf.com", "10.0.0.0/8", "!10.1.0.0/16"]);
+        assert_allow(s.check_host("vf.com", &[ip("10.2.3.4")]));
+        assert_deny(s.check_host("vf.com", &[ip("10.1.2.3")]));
+        assert_deny(s.check_host("vf.com", &[ip(PUBLIC), ip("10.1.2.3")]));
+
+        let lit = scope(&["203.0.113.0/24", "!203.0.113.7"]);
+        assert_deny(lit.check_host("203.0.113.7", &[]));
+        assert_deny(lit.check_url("http://203.0.113.7/", &[]));
+        assert_allow(lit.check_host("203.0.113.6", &[]));
+        assert_allow(lit.check_host("203.0.113.8", &[]));
+
+        let v6 = scope(&["vf.com", "!2001:db8:1::/48"]);
+        assert_deny(v6.check_host("vf.com", &[ip("2001:db8:1::1")]));
+        assert_deny(v6.check_url("http://[2001:db8:1::1]/", &[]));
+        assert_allow(v6.check_host("vf.com", &[ip("2001:db8:2::1")]));
+    }
+
+    #[test]
+    fn exclusion_beats_explicit_override_of_forbidden_range() {
+        let s = scope(&["vf.com", "127.0.0.0/8", "!127.0.0.2"]);
+        assert_allow(s.check_host("vf.com", &[ip("127.0.0.1")]));
+        assert_deny(s.check_host("vf.com", &[ip("127.0.0.2")]));
+        assert_deny(s.check_host("127.0.0.2", &[]));
+    }
+
+    #[test]
+    fn excluded_ipv4_cannot_be_reached_through_alternate_encodings() {
+        let s = scope(&["vf.com", "!203.0.113.0/24"]);
+        assert_deny(s.check_host("vf.com", &[ip("203.0.113.5")]));
+        assert_deny(s.check_host("vf.com", &[ip("::ffff:203.0.113.5")]));
+        assert_deny(s.check_host("vf.com", &[ip("::ffff:0:cb00:7105")]));
+        assert_deny(s.check_host("vf.com", &[ip("64:ff9b::cb00:7105")]));
+        assert_deny(s.check_host("vf.com", &[ip("2002:cb00:7105::")]));
+        assert_allow(s.check_host("vf.com", &[ip(PUBLIC)]));
+        assert_allow(s.check_host("vf.com", &[ip("203.0.114.1")]));
+    }
+
+    #[test]
+    fn exclusion_alone_never_allows() {
+        let s = scope(&[
+            "!vf.com",
+            "!*.example.com",
+            "!10.0.0.0/8",
+            "!93.184.216.0/24",
+        ]);
+        assert_deny(s.check_host("vf.com", &[ip(PUBLIC)]));
+        assert_deny(s.check_host("other.org", &[ip(PUBLIC)]));
+        assert_deny(s.check_host("a.example.com", &[ip(PUBLIC)]));
+        assert_deny(s.check_host("8.8.8.8", &[]));
+        assert_deny(s.check_host("10.1.1.1", &[]));
+        assert_deny(s.check_url("https://other.org/", &[ip("8.8.8.8")]));
+        assert!(s
+            .authorize_url("https://other.org/", &[ip("8.8.8.8")])
+            .is_err());
+    }
+
+    #[test]
+    fn exclusion_rules_are_validated() {
+        for bad in [
+            "!",
+            "!!vf.com",
+            "!*.com",
+            "!10.0.0.0/33",
+            "! vf.com",
+            "!bücher.de",
+        ] {
+            assert!(
+                Scope::new(&[bad]).is_err(),
+                "rule {bad:?} should be rejected"
+            );
+        }
+        assert!(Scope::new(&["!vf.com", "!*.vf.com", "!10.0.0.0/8", "!::1"]).is_ok());
+    }
+
+    #[test]
+    fn exclusion_reasons_are_reported() {
+        let s = scope(&["*.example.com", "!admin.example.com"]);
+        match s.check_host("admin.example.com", &[ip(PUBLIC)]) {
+            Decision::Deny(reason) => assert!(reason.contains("excluded"), "{reason}"),
+            Decision::Allow => panic!("expected Deny"),
+        }
+    }
+
+    #[test]
+    fn url_prefilter_rejects_encoded_and_ideographic_hosts() {
+        let s = vf();
+        assert_deny(s.check_url("https://%76f.com/", &[ip(PUBLIC)]));
+        assert_deny(s.check_url("https://vf\u{3002}com/", &[ip(PUBLIC)]));
+        assert_deny(s.check_url("https://vf.com%2eevil.com/", &[ip(PUBLIC)]));
+        assert_deny(s.check_url("http://[fe80::1%25eth0]/", &[]));
+        assert_deny(s.check_url("https://vf.com:%34%34%33/", &[ip(PUBLIC)]));
+        assert_deny(s.check_url("https://vf.com%/", &[ip(PUBLIC)]));
+        assert_deny(s.check_url("https://vf.com/\u{e9}", &[ip(PUBLIC)]));
+        assert_deny(s.check_url("https://vf.com/?q=\u{3002}", &[ip(PUBLIC)]));
+
+        let zone = scope(&["fe80::/10"]);
+        assert_deny(zone.check_url("http://[fe80::1%25eth0]/", &[]));
+        assert_allow(zone.check_url("http://[fe80::1]/", &[]));
+    }
+
+    #[test]
+    fn url_prefilter_reasons_are_specific() {
+        let s = vf();
+        let err = s
+            .authorize_url("https://%76f.com/", &[ip(PUBLIC)])
+            .unwrap_err();
+        assert!(err.contains("percent"), "{err}");
+        let err = s
+            .authorize_url("https://vf\u{3002}com/", &[ip(PUBLIC)])
+            .unwrap_err();
+        assert!(err.contains("non-ASCII"), "{err}");
+    }
+
+    #[test]
+    fn percent_is_still_legal_after_the_authority() {
+        let s = vf();
+        assert_allow(s.check_url("https://vf.com/a%20b", &[ip(PUBLIC)]));
+        assert_allow(s.check_url("https://vf.com/?q=%41%42", &[ip(PUBLIC)]));
+        assert_allow(s.check_url("https://vf.com/#frag%20ment", &[ip(PUBLIC)]));
+        assert_allow(s.check_url("https://vf.com?q=%41", &[ip(PUBLIC)]));
+        assert_allow(s.check_url("https://vf.com#%41", &[ip(PUBLIC)]));
+    }
+
+    #[test]
+    fn authorize_url_returns_exactly_the_validated_ips() {
+        let s = vf();
+        let ips = [ip(PUBLIC), ip("2001:db8::1")];
+        let approved = s.authorize_url("https://VF.COM./x?y=1", &ips).unwrap();
+        assert_eq!(approved.host, "vf.com");
+        assert_eq!(approved.port, 443);
+        assert_eq!(approved.ips, ips.to_vec());
+
+        let approved = s
+            .authorize_url("http://a.b.example.com/", &ips[..1])
+            .unwrap();
+        assert_eq!(approved.host, "a.b.example.com");
+        assert_eq!(approved.port, 80);
+        assert_eq!(approved.ips, vec![ip(PUBLIC)]);
+    }
+
+    #[test]
+    fn authorize_url_reports_the_effective_port() {
+        let s = scope(&["vf.com"]).with_ports(&[80, 443, 8443]);
+        let at = |url: &str| s.authorize_url(url, &[ip(PUBLIC)]).unwrap().port;
+        assert_eq!(at("https://vf.com/"), 443);
+        assert_eq!(at("http://vf.com/"), 80);
+        assert_eq!(at("https://vf.com:8443/"), 8443);
+        assert_eq!(at("http://vf.com:443/"), 443);
+        assert_eq!(at("https://vf.com:80/"), 80);
+        assert!(s
+            .authorize_url("https://vf.com:22/", &[ip(PUBLIC)])
+            .is_err());
+    }
+
+    #[test]
+    fn authorize_url_for_ip_literals_returns_the_literal() {
+        let s = scope(&["93.184.216.0/24", "2001:db8::/32"]);
+        let approved = s
+            .authorize_url("https://93.184.216.34/", &[ip("10.0.0.1")])
+            .unwrap();
+        assert_eq!(approved.host, "93.184.216.34");
+        assert_eq!(approved.port, 443);
+        assert_eq!(approved.ips, vec![ip("93.184.216.34")]);
+
+        let approved = s.authorize_url("http://[2001:db8::1]:80/", &[]).unwrap();
+        assert_eq!(approved.host, "2001:db8::1");
+        assert_eq!(approved.port, 80);
+        assert_eq!(approved.ips, vec![ip("2001:db8::1")]);
+
+        let approved = s.authorize_url("http://[2001:DB8:0:0::1]/", &[]).unwrap();
+        assert_eq!(approved.host, "2001:db8::1");
+    }
+
+    #[test]
+    fn authorize_url_does_not_dedupe_or_reorder_ips() {
+        let s = vf();
+        let ips = [ip("2001:db8::1"), ip(PUBLIC), ip("2001:db8::1")];
+        let approved = s.authorize_url("https://vf.com/", &ips).unwrap();
+        assert_eq!(approved.ips, ips.to_vec());
+    }
+
+    #[test]
+    fn check_wrappers_agree_with_authorize() {
+        let s = scope(&["vf.com", "*.example.com", "!bad.example.com", "10.0.0.0/8"]);
+        let cases: [(&str, Vec<IpAddr>); 12] = [
+            ("https://vf.com/", vec![ip(PUBLIC)]),
+            ("https://vf.com/", vec![]),
+            ("https://vf.com/", vec![ip("127.0.0.1")]),
+            ("https://bad.example.com/", vec![ip(PUBLIC)]),
+            ("https://ok.example.com:8443/", vec![ip(PUBLIC)]),
+            ("http://10.1.2.3/", vec![]),
+            ("http://8.8.8.8/", vec![]),
+            ("ftp://vf.com/", vec![ip(PUBLIC)]),
+            ("https://vf.com@evil.com/", vec![ip(PUBLIC)]),
+            ("https://%76f.com/", vec![ip(PUBLIC)]),
+            ("https://vf.com/\u{e9}", vec![ip(PUBLIC)]),
+            ("not a url", vec![]),
+        ];
+        for (url, ips) in cases {
+            match (s.authorize_url(url, &ips), s.check_url(url, &ips)) {
+                (Ok(_), Decision::Allow) => {}
+                (Err(reason), Decision::Deny(denied)) => assert_eq!(reason, denied, "{url}"),
+                (a, b) => panic!("{url}: authorize {a:?} disagrees with check {b:?}"),
+            }
+        }
+        for host in ["vf.com", "bad.example.com", "10.1.2.3", "", "VF.COM."] {
+            let ips = [ip(PUBLIC)];
+            match (s.authorize_host(host, &ips), s.check_host(host, &ips)) {
+                (Ok(_), Decision::Allow) => {}
+                (Err(reason), Decision::Deny(denied)) => assert_eq!(reason, denied, "{host}"),
+                (a, b) => panic!("{host}: authorize {a:?} disagrees with check {b:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ipv4_6to4_relay_anycast_edges() {
+        assert!(!forbidden("192.88.98.255"));
+        assert!(forbidden("192.88.99.0"));
+        assert!(forbidden("192.88.99.255"));
+        assert!(!forbidden("192.88.100.0"));
+    }
+
+    #[test]
+    fn teredo_block_edges() {
+        assert!(!forbidden("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+        assert!(forbidden("2001::"));
+        assert!(forbidden("2001:0:ffff:ffff:ffff:ffff:ffff:ffff"));
+        assert!(!forbidden("2001:1::"));
+        assert_deny(vf().check_host("vf.com", &[ip("2001:0:4136:e378:8000:63bf:3fff:fdd2")]));
+    }
+
+    #[test]
+    fn local_use_nat64_edges() {
+        assert!(!forbidden("64:ff9b:0:ffff:ffff:ffff:ffff:ffff"));
+        assert!(forbidden("64:ff9b:1::"));
+        assert!(forbidden("64:ff9b:1:ffff:ffff:ffff:ffff:ffff"));
+        assert!(!forbidden("64:ff9b:2::"));
+    }
+
+    #[test]
+    fn discard_prefix_edges() {
+        assert!(!forbidden("ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+        assert!(forbidden("100::"));
+        assert!(forbidden("100::ffff:ffff:ffff:ffff"));
+        assert!(!forbidden("100:0:0:1::"));
+        assert!(!forbidden("101::"));
+    }
+
+    #[test]
+    fn siit_is_judged_by_embedded_ipv4() {
+        assert!(forbidden("::ffff:0:7f00:1"));
+        assert!(forbidden("::ffff:0:a00:1"));
+        assert!(forbidden("::ffff:0:ffff:ffff"));
+        assert!(!forbidden("::ffff:0:5db8:d822"));
+        // Just outside the SIIT /96.
+        assert!(!forbidden("::ffff:1:7f00:1"));
+        assert!(!forbidden("::fffe:0:7f00:1"));
+        assert_deny(vf().check_host("vf.com", &[ip("::ffff:0:7f00:1")]));
+        assert_allow(vf().check_host("vf.com", &[ip("::ffff:0:5db8:d822")]));
+    }
+
+    #[test]
+    fn documentation_ranges_stay_allowed() {
+        for edge in [
+            "203.0.112.255",
+            "203.0.113.0",
+            "203.0.113.255",
+            "203.0.114.0",
+            "198.51.99.255",
+            "198.51.100.0",
+            "198.51.100.255",
+            "198.51.101.0",
+            "2001:db8::",
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(!forbidden(edge), "{edge} must not be forbidden");
+            assert_allow(vf().check_host("vf.com", &[ip(edge)]));
         }
     }
 }
