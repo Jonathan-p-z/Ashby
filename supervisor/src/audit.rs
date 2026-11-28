@@ -16,8 +16,13 @@
 //!
 //! Length prefixes remove any ambiguity between adjacent fields. Canonical
 //! `details` is compact JSON with object keys sorted bytewise, no whitespace,
-//! strings escaped with a fixed minimal scheme, and numbers as plain decimal
-//! integers. [`AuditLog::append`] refuses any `details` containing a floating
+//! strings escaped as described below, and numbers as plain decimal
+//! integers. String escaping, for keys and values alike: only `"` and `\` have
+//! a short escape (`\"` and `\\`); every character strictly below U+0020 is
+//! written as `\u00xx` with lowercase hexadecimal digits (this includes `\n`,
+//! `\r`, `\t`, `\b` and `\f`, which never use their short forms); everything
+//! else is written as raw UTF-8, including `/`, U+007F and non-ASCII text.
+//! [`AuditLog::append`] refuses any `details` containing a floating
 //! point number (at any depth) with [`AuditError::FloatInDetails`], because
 //! float rendering is not something a hash should depend on. Encode fractional
 //! values as strings or scaled integers.

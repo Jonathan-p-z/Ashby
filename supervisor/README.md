@@ -34,6 +34,13 @@ Budget enforcement is not implemented yet.
 - Budget enforcement (not implemented yet).
 - Non-HTTP protocols, proxies, and TLS validation.
 
+## Independent verifier
+
+`tools/verify_audit.py` re-checks a journal with a separate Python implementation of
+the documented hash format (standard library only), so a bug in the Rust code cannot
+hide itself. Run `python3 -I tools/verify_audit.py journal.jsonl`; it prints one line
+per entry and the head hash, and exits non-zero on any mismatch.
+
 ## Development
 
 ```
